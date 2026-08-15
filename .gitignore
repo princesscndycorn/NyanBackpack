@@ -30,3 +30,5 @@
 *.exe
 *.out
 *.app
+nyan/.vscode/.cortex-debug.peripherals.state.json
+nyan/.vscode/.cortex-debug.registers.state.json
