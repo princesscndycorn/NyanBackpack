@@ -47,13 +47,9 @@ const unsigned long SCAN_TIMEOUT = 3000; // 3 second scan (reduced to minimize W
 // NYAN BACKPACK BLE
 // ============================================================
 
-static BLEUUID serviceUUID(
-  "<UUID of the service you want to connect to>"
-);
-
-static BLEUUID charUUID(
-  "<UUID of the characteristic you want to connect to>"
-);
+// UUIDs will be discovered during pairing
+BLEUUID serviceUUID;
+BLEUUID charUUID;
 
 BLEAdvertisedDevice *backpack = nullptr;
 BLEClient *client = nullptr;
@@ -63,6 +59,8 @@ int currentImage = -1;
 
 // Persistent storage
 String savedDeviceAddress = "";
+String savedServiceUUID = "";
+String savedCharUUID = "";
 bool autoConnectAttempted = false;
 unsigned long lastErrorLogTime = 0;
 const unsigned long ERROR_LOG_COOLDOWN = 5000; // Only log error every 5 seconds
@@ -308,32 +306,53 @@ bool connectToBackpack() {
 // NVS STORAGE FUNCTIONS
 // ============================================================
 
-void savePairedDevice(String address) {
+void savePairedDevice(String address, String svcUUID, String chrUUID) {
   preferences.begin("nyan", false);
   preferences.putString("pairedAddr", address);
+  preferences.putString("serviceUUID", svcUUID);
+  preferences.putString("charUUID", chrUUID);
   preferences.end();
   savedDeviceAddress = address;
+  savedServiceUUID = svcUUID;
+  savedCharUUID = chrUUID;
   Serial.print("Saved paired device: ");
   Serial.println(address);
+  Serial.print("  Service UUID: ");
+  Serial.println(svcUUID);
+  Serial.print("  Char UUID: ");
+  Serial.println(chrUUID);
 }
 
-String loadPairedDevice() {
+void loadPairedDevice() {
   preferences.begin("nyan", true);
-  String address = preferences.getString("pairedAddr", "");
+  savedDeviceAddress = preferences.getString("pairedAddr", "");
+  savedServiceUUID = preferences.getString("serviceUUID", "");
+  savedCharUUID = preferences.getString("charUUID", "");
   preferences.end();
-  return address;
+  
+  if (savedServiceUUID.length() > 0) {
+    serviceUUID = BLEUUID(savedServiceUUID.c_str());
+  }
+  if (savedCharUUID.length() > 0) {
+    charUUID = BLEUUID(savedCharUUID.c_str());
+  }
 }
 
 void forgetPairedDevice() {
   preferences.begin("nyan", false);
   preferences.remove("pairedAddr");
+  preferences.remove("serviceUUID");
+  preferences.remove("charUUID");
   preferences.end();
   savedDeviceAddress = "";
+  savedServiceUUID = "";
+  savedCharUUID = "";
   Serial.println("Forgot paired device");
 }
 
 bool connectToSavedDevice() {
-  if (savedDeviceAddress.length() == 0) {
+  if (savedDeviceAddress.length() == 0 || savedServiceUUID.length() == 0 || savedCharUUID.length() == 0) {
+    Serial.println("Cannot reconnect: Missing saved device info or UUIDs.");
     return false;
   }
 
@@ -351,7 +370,7 @@ bool connectToSavedDevice() {
     client = tempClient;
     backpack = new BLEAdvertisedDevice();
 
-    // Try to get the backpack service and characteristic
+    // Try to get the backpack service and characteristic using saved UUIDs
     BLERemoteService *service = client->getService(serviceUUID);
     if (service) {
       backpackChar = service->getCharacteristic(charUUID);
@@ -359,8 +378,13 @@ bool connectToSavedDevice() {
         Serial.println("Backpack service and characteristic found!");
         Serial.println("Ready to send images!");
         return true;
+      } else {
+        Serial.println("Characteristic not found.");
       }
+    } else {
+      Serial.println("Service not found.");
     }
+    tempClient->disconnect();
   } else {
     Serial.println("Failed to reconnect to saved device");
     tempClient->disconnect();
@@ -1036,22 +1060,51 @@ void handlePair() {
     }
     Serial.println("==========================================");
     
-    // Try to get the backpack service and characteristic
-    BLERemoteService *service = client->getService(serviceUUID);
-    if (service) {
-      Serial.println("Service found!");
-      backpackChar = service->getCharacteristic(charUUID);
-      if (backpackChar) {
-        Serial.println("Backpack characteristic found!");
-        Serial.println("Ready to send images!");
+    // Find and save the FFF0 service and FFF2 characteristic
+    BLERemoteService *service = nullptr;
+    BLERemoteCharacteristic *characteristic = nullptr;
+    String foundServiceUUID = "";
+    String foundCharUUID = "";
+    
+    for (auto& kv : *servicesMap) {
+      BLERemoteService *svc = kv.second;
+      String svcUUIDStr = svc->getUUID().toString().c_str();
+      
+      // Look for FFF0 service (case-insensitive)
+      if (svcUUIDStr.indexOf("fff0") >= 0) {
+        service = svc;
+        foundServiceUUID = svcUUIDStr;
+        Serial.println("Found FFF0 service!");
         
-        // Save device address persistently
-        savePairedDevice(address);
-      } else {
-        Serial.println("ERROR: Characteristic not found. Check charUUID.");
+        // Look for FFF2 characteristic
+        std::map<std::string, BLERemoteCharacteristic*> *charsMap = svc->getCharacteristics();
+        for (auto& kvChar : *charsMap) {
+          BLERemoteCharacteristic *chr = kvChar.second;
+          String chrUUIDStr = chr->getUUID().toString().c_str();
+          
+          if (chrUUIDStr.indexOf("fff2") >= 0) {
+            characteristic = chr;
+            foundCharUUID = chrUUIDStr;
+            Serial.println("Found FFF2 characteristic!");
+            break;
+          }
+        }
+        break;
       }
+    }
+    
+    if (characteristic) {
+      backpackChar = characteristic;
+      serviceUUID = BLEUUID(foundServiceUUID.c_str());
+      charUUID = BLEUUID(foundCharUUID.c_str());
+      
+      Serial.println("Backpack ready!");
+      Serial.println("Ready to send images!");
+      
+      // Save device address and UUIDs persistently
+      savePairedDevice(address, foundServiceUUID, foundCharUUID);
     } else {
-      Serial.println("ERROR: Service not found. Check serviceUUID.");
+      Serial.println("ERROR: Could not find FFF0 service or FFF2 characteristic.");
     }
     
     StaticJsonDocument<512> responseDoc;
@@ -1155,11 +1208,15 @@ void setup() {
 
   Serial.println("Bluetooth initialized");
   
-  // Load saved device and attempt reconnection
-  savedDeviceAddress = loadPairedDevice();
+  // Load saved device and UUIDs
+  loadPairedDevice();
   if (savedDeviceAddress.length() > 0) {
     Serial.print("Found saved device: ");
     Serial.println(savedDeviceAddress);
+    Serial.print("  Service UUID: ");
+    Serial.println(savedServiceUUID);
+    Serial.print("  Char UUID: ");
+    Serial.println(savedCharUUID);
     
     delay(500); // Give BLE stack time to initialize
     
