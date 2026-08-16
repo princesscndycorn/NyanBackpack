@@ -64,6 +64,8 @@ int currentImage = -1;
 // Persistent storage
 String savedDeviceAddress = "";
 bool autoConnectAttempted = false;
+unsigned long lastErrorLogTime = 0;
+const unsigned long ERROR_LOG_COOLDOWN = 5000; // Only log error every 5 seconds
 
 // ============================================================
 // BRAKE STATE
@@ -376,11 +378,12 @@ void showImage(int image) {
 
   // Make sure we're connected
   if (!backpackChar) {
-
-    Serial.println(
-      "Cannot send image - backpack unavailable."
-    );
-
+    // Only log error once every 5 seconds to avoid spam
+    unsigned long now = millis();
+    if (now - lastErrorLogTime > ERROR_LOG_COOLDOWN) {
+      Serial.println("Cannot send image - backpack unavailable.");
+      lastErrorLogTime = now;
+    }
     return;
   }
 
@@ -1135,10 +1138,14 @@ void setup() {
     Serial.print("Found saved device: ");
     Serial.println(savedDeviceAddress);
     
+    delay(500); // Give BLE stack time to initialize
+    
     // Attempt to reconnect
     if (connectToSavedDevice()) {
       autoConnectAttempted = true;
-      Serial.println("Auto-reconnected to saved device!");
+      Serial.println("✓ Auto-reconnected to saved device!");
+    } else {
+      Serial.println("✗ Auto-reconnect failed. Use web portal to pair.");
     }
   }
   
@@ -1156,6 +1163,21 @@ void loop() {
 
   // Handle web server requests (MUST be frequent!)
   server.handleClient();
+
+  // Try to reconnect to saved device if connection is lost
+  if (savedDeviceAddress.length() > 0 && !backpackChar && !isScanning) {
+    static unsigned long lastReconnectAttempt = 0;
+    unsigned long now = millis();
+    
+    // Attempt reconnect every 10 seconds
+    if (now - lastReconnectAttempt > 10000) {
+      Serial.println("Connection lost. Attempting to reconnect...");
+      if (connectToSavedDevice()) {
+        Serial.println("Successfully reconnected!");
+      }
+      lastReconnectAttempt = now;
+    }
+  }
 
   bool brake =
     digitalRead(BRAKE_PIN) == LOW;
