@@ -1018,17 +1018,40 @@ void handlePair() {
     client = pairingClient;
     backpack = new BLEAdvertisedDevice();
     
+    // Debug: List all services and characteristics
+    Serial.println();
+    Serial.println("=== Available Services & Characteristics ===");
+    std::map<std::string, BLERemoteService*> *servicesMap = client->getServices();
+    for (auto& kv : *servicesMap) {
+      BLERemoteService *svc = kv.second;
+      Serial.print("Service UUID: ");
+      Serial.println(svc->getUUID().toString().c_str());
+      
+      std::map<std::string, BLERemoteCharacteristic*> *charsMap = svc->getCharacteristics();
+      for (auto& kvChar : *charsMap) {
+        BLERemoteCharacteristic *chr = kvChar.second;
+        Serial.print("  Characteristic UUID: ");
+        Serial.println(chr->getUUID().toString().c_str());
+      }
+    }
+    Serial.println("==========================================");
+    
     // Try to get the backpack service and characteristic
     BLERemoteService *service = client->getService(serviceUUID);
     if (service) {
+      Serial.println("Service found!");
       backpackChar = service->getCharacteristic(charUUID);
       if (backpackChar) {
-        Serial.println("Backpack service and characteristic found!");
+        Serial.println("Backpack characteristic found!");
         Serial.println("Ready to send images!");
         
         // Save device address persistently
         savePairedDevice(address);
+      } else {
+        Serial.println("ERROR: Characteristic not found. Check charUUID.");
       }
+    } else {
+      Serial.println("ERROR: Service not found. Check serviceUUID.");
     }
     
     StaticJsonDocument<512> responseDoc;
