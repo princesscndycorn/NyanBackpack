@@ -1,4 +1,24 @@
 #include <BLEDevice.h>
+#include "WiFi.h"
+#include <WebServer.h>
+#include <ArduinoJson.h>
+
+WebServer server(80);
+
+// ============================================================
+// BLE SCAN RESULTS
+// ============================================================
+
+struct ScannedDevice {
+  String address;
+  String name;
+  int rssi;
+};
+
+std::vector<ScannedDevice> scannedDevices;
+bool isScanning = false;
+unsigned long scanStartTime = 0;
+const unsigned long SCAN_TIMEOUT = 3000; // 3 second scan (reduced to minimize WiFi interference)
 
 // ============================================================
 // INPUTS
@@ -97,8 +117,64 @@ uint8_t imagePacket[] = {
 
 
 // ============================================================
-// BLE SCAN CALLBACK
+// BLE SCAN CALLBACK - For Backpack Discovery
 // ============================================================
+
+class BackpackScanCallbacks : public BLEAdvertisedDeviceCallbacks {
+
+  void onResult(BLEAdvertisedDevice device) override {
+
+    if (device.haveName() &&
+        device.getName() == "<DEVICE NAME OF YOUR NYAN BACKPACK>") {
+
+      Serial.println("Found backpack!");
+
+      backpack =
+        new BLEAdvertisedDevice(device);
+
+      BLEDevice::getScan()->stop();
+    }
+  }
+};
+
+
+// ============================================================
+// BLE SCAN CALLBACK - For Web UI Device Discovery
+// ============================================================
+
+class WebScanCallbacks : public BLEAdvertisedDeviceCallbacks {
+
+  void onResult(BLEAdvertisedDevice device) override {
+
+    if (device.haveName()) {
+      
+      ScannedDevice scannedDevice;
+      scannedDevice.address = device.getAddress().toString().c_str();
+      scannedDevice.name = device.getName().c_str();
+      scannedDevice.rssi = device.getRSSI();
+      
+      // Check if already in list
+      bool found = false;
+      for (auto& dev : scannedDevices) {
+        if (dev.address == scannedDevice.address) {
+          dev.rssi = scannedDevice.rssi;
+          found = true;
+          break;
+        }
+      }
+      
+      if (!found) {
+        scannedDevices.push_back(scannedDevice);
+        Serial.print("Found BLE device: ");
+        Serial.print(scannedDevice.name.c_str());
+        Serial.print(" (");
+        Serial.print(scannedDevice.address.c_str());
+        Serial.println(")");
+      }
+    }
+  }
+};
+
 
 class ScanCallbacks : public BLEAdvertisedDeviceCallbacks {
 
@@ -139,8 +215,8 @@ bool connectToBackpack() {
 
   scan->setActiveScan(true);
 
-  // Scan for 5 seconds
-  scan->start(5, false);
+  // Scan for 2 seconds (reduced to minimize WiFi interference)
+  scan->start(2, false);
 
   if (!backpack) {
 
@@ -299,20 +375,555 @@ void showImage(int image) {
 
 
 // ============================================================
+// WEB SERVER HANDLERS
+// ============================================================
+
+void handleRoot() {
+  
+  String html = R"~~~(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Nyan Backpack - BLE Pairing</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+    }
+    
+    .container {
+      background: white;
+      border-radius: 10px;
+      box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2);
+      max-width: 500px;
+      width: 100%;
+      padding: 30px;
+    }
+    
+    h1 {
+      color: #333;
+      margin-bottom: 10px;
+      font-size: 28px;
+    }
+    
+    .subtitle {
+      color: #666;
+      margin-bottom: 30px;
+      font-size: 14px;
+    }
+    
+    .controls {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 20px;
+    }
+    
+    button {
+      flex: 1;
+      padding: 12px 20px;
+      border: none;
+      border-radius: 5px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.3s ease;
+    }
+    
+    .btn-scan {
+      background: #667eea;
+      color: white;
+    }
+    
+    .btn-scan:hover:not(:disabled) {
+      background: #5568d3;
+      transform: translateY(-2px);
+      box-shadow: 0 5px 15px rgba(102, 126, 234, 0.4);
+    }
+    
+    .btn-scan:disabled {
+      background: #ccc;
+      cursor: not-allowed;
+      opacity: 0.6;
+    }
+    
+    .btn-clear {
+      background: #f5f5f5;
+      color: #333;
+      border: 1px solid #ddd;
+    }
+    
+    .btn-clear:hover {
+      background: #efefef;
+    }
+    
+    .status {
+      padding: 12px;
+      border-radius: 5px;
+      margin-bottom: 20px;
+      font-size: 14px;
+      display: none;
+    }
+    
+    .status.show {
+      display: block;
+    }
+    
+    .status.scanning {
+      background: #e3f2fd;
+      color: #1976d2;
+      border-left: 4px solid #1976d2;
+    }
+    
+    .status.success {
+      background: #e8f5e9;
+      color: #388e3c;
+      border-left: 4px solid #388e3c;
+    }
+    
+    .status.error {
+      background: #ffebee;
+      color: #c62828;
+      border-left: 4px solid #c62828;
+    }
+    
+    .devices {
+      margin-top: 20px;
+    }
+    
+    .device-list {
+      max-height: 400px;
+      overflow-y: auto;
+    }
+    
+    .device-item {
+      padding: 15px;
+      border: 1px solid #e0e0e0;
+      border-radius: 5px;
+      margin-bottom: 10px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      background: #f9f9f9;
+    }
+    
+    .device-item:hover {
+      background: #f0f7ff;
+      border-color: #667eea;
+      box-shadow: 0 2px 8px rgba(102, 126, 234, 0.2);
+    }
+    
+    .device-item.selected {
+      background: #e3f2fd;
+      border-color: #667eea;
+      box-shadow: 0 2px 8px rgba(102, 126, 234, 0.3);
+    }
+    
+    .device-name {
+      font-weight: 600;
+      color: #333;
+      margin-bottom: 4px;
+    }
+    
+    .device-address {
+      font-size: 12px;
+      color: #999;
+      font-family: monospace;
+      margin-bottom: 4px;
+    }
+    
+    .device-rssi {
+      font-size: 12px;
+      color: #666;
+    }
+    
+    .empty-state {
+      text-align: center;
+      padding: 40px 20px;
+      color: #999;
+    }
+    
+    .empty-state-icon {
+      font-size: 40px;
+      margin-bottom: 10px;
+    }
+    
+    .btn-pair {
+      width: 100%;
+      padding: 12px 20px;
+      background: #4caf50;
+      color: white;
+      border: none;
+      border-radius: 5px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      margin-top: 20px;
+      transition: all 0.3s ease;
+      display: none;
+    }
+    
+    .btn-pair.show {
+      display: block;
+    }
+    
+    .btn-pair:hover {
+      background: #45a049;
+      transform: translateY(-2px);
+      box-shadow: 0 5px 15px rgba(76, 175, 80, 0.4);
+    }
+    
+    .btn-pair:disabled {
+      background: #ccc;
+      cursor: not-allowed;
+      opacity: 0.6;
+      transform: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>🐱 Nyan Backpack</h1>
+    <p class="subtitle">Bluetooth Device Pairing</p>
+    
+    <div class="controls">
+      <button class="btn-scan" onclick="scanDevices()" id="scanBtn">Scan for Devices</button>
+      <button class="btn-clear" onclick="clearDevices()">Clear</button>
+    </div>
+    
+    <div class="status" id="status"></div>
+    
+    <div class="devices">
+      <div class="device-list" id="deviceList">
+        <div class="empty-state">
+          <div class="empty-state-icon">📡</div>
+          <p>Click "Scan for Devices" to find Bluetooth devices</p>
+        </div>
+      </div>
+    </div>
+    
+    <button class="btn-pair" id="pairBtn" onclick="pairDevice()">Pair with Selected Device</button>
+  </div>
+
+  <script>
+    let selectedDevice = null;
+    
+    async function scanDevices() {
+      const btn = document.getElementById('scanBtn');
+      const status = document.getElementById('status');
+      
+      btn.disabled = true;
+      status.className = 'status show scanning';
+      status.textContent = '🔍 Scanning for Bluetooth devices...';
+      
+      try {
+        const response = await fetch('/api/scan');
+        const data = await response.json();
+        
+        if (data.scanning) {
+          status.textContent = '⏳ Scan in progress (' + data.progress + 's)...';
+          setTimeout(getScanResults, 1000);
+        } else {
+          displayDevices(data.devices);
+          status.className = 'status show success';
+          status.textContent = '✓ Found ' + data.devices.length + ' device(s)';
+          btn.disabled = false;
+        }
+      } catch (error) {
+        status.className = 'status show error';
+        status.textContent = '✗ Error scanning: ' + error.message;
+        btn.disabled = false;
+      }
+    }
+    
+    async function getScanResults() {
+      const btn = document.getElementById('scanBtn');
+      const status = document.getElementById('status');
+      
+      try {
+        const response = await fetch('/api/scan');
+        const data = await response.json();
+        
+        if (data.scanning) {
+          status.textContent = '⏳ Scan in progress (' + data.progress + 's)...';
+          setTimeout(getScanResults, 1000);
+        } else {
+          displayDevices(data.devices);
+          status.className = 'status show success';
+          status.textContent = '✓ Found ' + data.devices.length + ' device(s)';
+          btn.disabled = false;
+        }
+      } catch (error) {
+        status.className = 'status show error';
+        status.textContent = '✗ Error: ' + error.message;
+        btn.disabled = false;
+      }
+    }
+    
+    function displayDevices(devices) {
+      const deviceList = document.getElementById('deviceList');
+      
+      if (devices.length === 0) {
+        deviceList.innerHTML = '<div class="empty-state"><div class="empty-state-icon">📭</div><p>No devices found</p></div>';
+        return;
+      }
+      
+      let html = '';
+      for (let i = 0; i < devices.length; i++) {
+        const device = devices[i];
+        html += '<div class="device-item" onclick="selectDevice(\'' + device.address + '\', \'' + device.name + '\')"><div class="device-name">' + device.name + '</div><div class="device-address">' + device.address + '</div><div class="device-rssi">Signal: ' + device.rssi + ' dBm</div></div>';
+      }
+      deviceList.innerHTML = html;
+    }
+    
+    function selectDevice(address, name) {
+      selectedDevice = { address, name };
+      
+      const items = document.querySelectorAll('.device-item');
+      for (let i = 0; i < items.length; i++) {
+        items[i].classList.remove('selected');
+      }
+      
+      event.currentTarget.classList.add('selected');
+      document.getElementById('pairBtn').classList.add('show');
+    }
+    
+    async function pairDevice() {
+      if (!selectedDevice) return;
+      
+      const btn = document.getElementById('pairBtn');
+      const status = document.getElementById('status');
+      
+      btn.disabled = true;
+      status.className = 'status show scanning';
+      status.textContent = '🔗 Pairing with ' + selectedDevice.name + '...';
+      
+      try {
+        const response = await fetch('/api/pair', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ address: selectedDevice.address })
+        });
+        
+        const data = await response.json();
+        
+        if (data.success) {
+          status.className = 'status show success';
+          status.textContent = '✓ Successfully paired with ' + selectedDevice.name;
+        } else {
+          status.className = 'status show error';
+          status.textContent = '✗ Pairing failed: ' + data.error;
+        }
+      } catch (error) {
+        status.className = 'status show error';
+        status.textContent = '✗ Error: ' + error.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+    
+    function clearDevices() {
+      selectedDevice = null;
+      document.getElementById('deviceList').innerHTML = '<div class="empty-state"><div class="empty-state-icon">📡</div><p>Click "Scan for Devices" to find Bluetooth devices</p></div>';
+      document.getElementById('pairBtn').classList.remove('show');
+      document.getElementById('status').className = 'status';
+    }
+  </script>
+</body>
+</html>
+  )~~~";
+  
+  server.send(200, "text/html", html);
+}
+
+void handleScan() {
+  
+  // Check if scan is running
+  if (isScanning) {
+    
+    unsigned long elapsed = millis() - scanStartTime;
+    
+    // Scan complete?
+    if (elapsed >= SCAN_TIMEOUT) {
+      
+      isScanning = false;
+      BLEDevice::getScan()->stop();
+    }
+  }
+  
+  // Start new scan if not already scanning
+  if (!isScanning && scannedDevices.empty()) {
+    
+    scannedDevices.clear();
+    isScanning = true;
+    scanStartTime = millis();
+    
+    BLEScan *scan = BLEDevice::getScan();
+    scan->setAdvertisedDeviceCallbacks(new WebScanCallbacks());
+    scan->setActiveScan(true);
+    scan->start(SCAN_TIMEOUT / 1000, false);
+    
+    Serial.println("Started BLE scan for web interface...");
+  }
+  
+  // Always return devices found so far (with scanning status)
+  StaticJsonDocument<2048> jsonDoc;
+  jsonDoc["scanning"] = isScanning;
+  
+  if (isScanning) {
+    unsigned long elapsed = millis() - scanStartTime;
+    jsonDoc["progress"] = (int)(elapsed / 1000);
+  }
+  
+  JsonArray devicesArray = jsonDoc.createNestedArray("devices");
+  for (const auto& device : scannedDevices) {
+    JsonObject deviceObj = devicesArray.createNestedObject();
+    deviceObj["address"] = device.address;
+    deviceObj["name"] = device.name;
+    deviceObj["rssi"] = device.rssi;
+  }
+  
+  String response;
+  serializeJson(jsonDoc, response);
+  
+  server.send(200, "application/json", response);
+}
+
+void handlePair() {
+  
+  if (server.method() != HTTP_POST) {
+    server.send(405, "application/json", "{\"success\":false,\"error\":\"Method not allowed\"}");
+    return;
+  }
+  
+  // Parse JSON body
+  StaticJsonDocument<256> jsonDoc;
+  DeserializationError error = deserializeJson(jsonDoc, server.arg("plain"));
+  
+  if (error) {
+    server.send(400, "application/json", "{\"success\":false,\"error\":\"Invalid JSON\"}");
+    return;
+  }
+  
+  String address = jsonDoc["address"];
+  
+  if (address.length() == 0) {
+    server.send(400, "application/json", "{\"success\":false,\"error\":\"Missing address\"}");
+    return;
+  }
+  
+  // Attempt to connect to device
+  Serial.print("Attempting to pair with: ");
+  Serial.println(address);
+  
+  BLEDevice::getScan()->stop();
+  
+  BLEClient *pairingClient = BLEDevice::createClient();
+  BLEAddress bleAddr(address.c_str());
+  
+  if (pairingClient->connect(bleAddr)) {
+    Serial.println("Successfully connected!");
+    
+    // Get services (returns a map with string keys, not uint16_t)
+    std::map<std::string, BLERemoteService*> *services = pairingClient->getServices();
+    Serial.print("Found ");
+    Serial.print(services->size());
+    Serial.println(" service(s)");
+    
+    // Store the connection globally for future use
+    client = pairingClient;
+    backpack = new BLEAdvertisedDevice();
+    
+    // Try to get the backpack service and characteristic
+    BLERemoteService *service = client->getService(serviceUUID);
+    if (service) {
+      backpackChar = service->getCharacteristic(charUUID);
+      if (backpackChar) {
+        Serial.println("Backpack service and characteristic found!");
+        Serial.println("Ready to send images!");
+      }
+    }
+    
+    StaticJsonDocument<512> responseDoc;
+    responseDoc["success"] = true;
+    responseDoc["message"] = "Paired successfully with " + address;
+    responseDoc["servicesCount"] = (int)services->size();
+    
+    String response;
+    serializeJson(responseDoc, response);
+    
+    server.send(200, "application/json", response);
+    return;
+  } else {
+    Serial.println("Failed to connect");
+    
+    pairingClient->disconnect();
+    
+    server.send(500, "application/json", "{\"success\":false,\"error\":\"Connection failed\"}");
+    return;
+  }
+}
+
+void handleNotFound() {
+  server.send(404, "text/plain", "Not Found");
+}
+
+
+// ============================================================
 // SETUP
 // ============================================================
 
 void setup() {
-
   Serial.begin(115200);
 
   delay(1500);
-
 
   Serial.println();
   Serial.println("=============================");
   Serial.println(" NYAN Motorcycle Controller");
   Serial.println("=============================");
+
+  // ----------------------------------------------------------
+  // Setup WiFi (AP Mode)
+  // ----------------------------------------------------------
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("ESP_AP", "123456789");
+  
+  delay(500);
+  
+  Serial.println("WiFi AP Mode Enabled");
+  Serial.print("AP SSID: ESP_AP");
+  Serial.print("  Password: 123456789");
+  Serial.print("  IP: ");
+  Serial.println(WiFi.softAPIP());
+
+  // ----------------------------------------------------------
+  // Setup Web Server
+  // ----------------------------------------------------------
+
+  server.on("/", handleRoot);
+  server.on("/api/scan", handleScan);
+  server.on("/api/pair", handlePair);
+  server.onNotFound(handleNotFound);
+  server.begin();
+
+  Serial.println("Web server started");
+  Serial.print("Connect to: http://");
+  Serial.println(WiFi.softAPIP());
 
 
   // ----------------------------------------------------------
@@ -343,28 +954,8 @@ void setup() {
     "XIAO-NYAN"
   );
 
-
-  // ----------------------------------------------------------
-  // Keep trying until backpack connects
-  // ----------------------------------------------------------
-
-  while (!connectToBackpack()) {
-
-    Serial.println(
-      "Retrying in 3 seconds..."
-    );
-
-    delay(3000);
-  }
-
-
-  // ----------------------------------------------------------
-  // Start with normal image
-  // ----------------------------------------------------------
-
-  showImage(
-    IMAGE_NORMAL
-  );
+  Serial.println("Bluetooth initialized");
+  Serial.println("Use the web portal to scan and pair with devices");
 }
 
 
@@ -373,6 +964,9 @@ void setup() {
 // ============================================================
 
 void loop() {
+
+  // Handle web server requests (MUST be frequent!)
+  server.handleClient();
 
   bool brake =
     digitalRead(BRAKE_PIN) == LOW;
