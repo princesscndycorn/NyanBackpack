@@ -2,8 +2,10 @@
 #include "WiFi.h"
 #include <WebServer.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 
 WebServer server(80);
+Preferences preferences;
 
 // ============================================================
 // BLE SCAN RESULTS
@@ -58,6 +60,10 @@ BLEClient *client = nullptr;
 BLERemoteCharacteristic *backpackChar = nullptr;
 
 int currentImage = -1;
+
+// Persistent storage
+String savedDeviceAddress = "";
+bool autoConnectAttempted = false;
 
 // ============================================================
 // BRAKE STATE
@@ -293,6 +299,72 @@ bool connectToBackpack() {
   Serial.println("Backpack READY!");
 
   return true;
+}
+
+
+// ============================================================
+// NVS STORAGE FUNCTIONS
+// ============================================================
+
+void savePairedDevice(String address) {
+  preferences.begin("nyan", false);
+  preferences.putString("pairedAddr", address);
+  preferences.end();
+  savedDeviceAddress = address;
+  Serial.print("Saved paired device: ");
+  Serial.println(address);
+}
+
+String loadPairedDevice() {
+  preferences.begin("nyan", true);
+  String address = preferences.getString("pairedAddr", "");
+  preferences.end();
+  return address;
+}
+
+void forgetPairedDevice() {
+  preferences.begin("nyan", false);
+  preferences.remove("pairedAddr");
+  preferences.end();
+  savedDeviceAddress = "";
+  Serial.println("Forgot paired device");
+}
+
+bool connectToSavedDevice() {
+  if (savedDeviceAddress.length() == 0) {
+    return false;
+  }
+
+  Serial.println();
+  Serial.println("-----------------------------");
+  Serial.print("Attempting to reconnect to saved device: ");
+  Serial.println(savedDeviceAddress);
+
+  BLEClient *tempClient = BLEDevice::createClient();
+  BLEAddress bleAddr(savedDeviceAddress.c_str());
+
+  if (tempClient->connect(bleAddr)) {
+    Serial.println("Successfully reconnected!");
+
+    client = tempClient;
+    backpack = new BLEAdvertisedDevice();
+
+    // Try to get the backpack service and characteristic
+    BLERemoteService *service = client->getService(serviceUUID);
+    if (service) {
+      backpackChar = service->getCharacteristic(charUUID);
+      if (backpackChar) {
+        Serial.println("Backpack service and characteristic found!");
+        Serial.println("Ready to send images!");
+        return true;
+      }
+    }
+  } else {
+    Serial.println("Failed to reconnect to saved device");
+    tempClient->disconnect();
+  }
+
+  return false;
 }
 
 
@@ -590,6 +662,31 @@ void handleRoot() {
       opacity: 0.6;
       transform: none;
     }
+    
+    .btn-forget {
+      width: 100%;
+      padding: 10px 20px;
+      background: #f44336;
+      color: white;
+      border: none;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      margin-top: 10px;
+      transition: all 0.3s ease;
+      display: none;
+    }
+    
+    .btn-forget.show {
+      display: block;
+    }
+    
+    .btn-forget:hover {
+      background: #da190b;
+      transform: translateY(-2px);
+      box-shadow: 0 5px 15px rgba(244, 67, 54, 0.4);
+    }
   </style>
 </head>
 <body>
@@ -614,6 +711,7 @@ void handleRoot() {
     </div>
     
     <button class="btn-pair" id="pairBtn" onclick="pairDevice()">Pair with Selected Device</button>
+    <button class="btn-forget" id="forgetBtn" onclick="forgetDevice()">Forget Paired Device</button>
   </div>
 
   <script>
@@ -741,6 +839,39 @@ void handleRoot() {
       document.getElementById('pairBtn').classList.remove('show');
       document.getElementById('status').className = 'status';
     }
+    
+    async function forgetDevice() {
+      if (confirm('Are you sure you want to forget the paired device?')) {
+        try {
+          const response = await fetch('/api/forget', { method: 'POST' });
+          const data = await response.json();
+          if (data.success) {
+            const status = document.getElementById('status');
+            status.className = 'status show success';
+            status.textContent = '✓ Paired device forgotten';
+            document.getElementById('forgetBtn').classList.remove('show');
+            setTimeout(() => { location.reload(); }, 2000);
+          }
+        } catch (error) {
+          alert('Error: ' + error.message);
+        }
+      }
+    }
+    
+    window.addEventListener('load', async () => {
+      try {
+        const response = await fetch('/api/status');
+        const data = await response.json();
+        if (data.paired) {
+          document.getElementById('forgetBtn').classList.add('show');
+          const status = document.getElementById('status');
+          status.className = 'status show success';
+          status.textContent = '✓ Connected to ' + data.deviceName;
+        }
+      } catch (error) {
+        console.log('Status check failed:', error);
+      }
+    });
   </script>
 </body>
 </html>
@@ -802,6 +933,43 @@ void handleScan() {
   server.send(200, "application/json", response);
 }
 
+void handleStatus() {
+  StaticJsonDocument<256> jsonDoc;
+  jsonDoc["paired"] = (backpackChar != nullptr);
+  if (backpackChar != nullptr) {
+    jsonDoc["deviceAddress"] = savedDeviceAddress;
+    jsonDoc["deviceName"] = "Nyan Backpack";
+  }
+  
+  String response;
+  serializeJson(jsonDoc, response);
+  server.send(200, "application/json", response);
+}
+
+void handleForget() {
+  if (server.method() != HTTP_POST) {
+    server.send(405, "application/json", "{\"success\":false,\"error\":\"Method not allowed\"}");
+    return;
+  }
+  
+  forgetPairedDevice();
+  
+  // Disconnect current connection
+  if (client) {
+    client->disconnect();
+    client = nullptr;
+  }
+  backpackChar = nullptr;
+  
+  StaticJsonDocument<256> responseDoc;
+  responseDoc["success"] = true;
+  responseDoc["message"] = "Device forgotten";
+  
+  String response;
+  serializeJson(responseDoc, response);
+  server.send(200, "application/json", response);
+}
+
 void handlePair() {
   
   if (server.method() != HTTP_POST) {
@@ -854,6 +1022,9 @@ void handlePair() {
       if (backpackChar) {
         Serial.println("Backpack service and characteristic found!");
         Serial.println("Ready to send images!");
+        
+        // Save device address persistently
+        savePairedDevice(address);
       }
     }
     
@@ -918,6 +1089,8 @@ void setup() {
   server.on("/", handleRoot);
   server.on("/api/scan", handleScan);
   server.on("/api/pair", handlePair);
+  server.on("/api/status", handleStatus);
+  server.on("/api/forget", handleForget);
   server.onNotFound(handleNotFound);
   server.begin();
 
@@ -955,7 +1128,23 @@ void setup() {
   );
 
   Serial.println("Bluetooth initialized");
-  Serial.println("Use the web portal to scan and pair with devices");
+  
+  // Load saved device and attempt reconnection
+  savedDeviceAddress = loadPairedDevice();
+  if (savedDeviceAddress.length() > 0) {
+    Serial.print("Found saved device: ");
+    Serial.println(savedDeviceAddress);
+    
+    // Attempt to reconnect
+    if (connectToSavedDevice()) {
+      autoConnectAttempted = true;
+      Serial.println("Auto-reconnected to saved device!");
+    }
+  }
+  
+  if (!autoConnectAttempted) {
+    Serial.println("Use the web portal to scan and pair with devices");
+  }
 }
 
 
