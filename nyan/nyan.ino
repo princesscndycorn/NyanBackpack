@@ -78,8 +78,12 @@ unsigned long brakeReleasedAt = 0;
 // ============================================================
 // BASE IMAGE PACKET
 //
-// This is the Image 3 packet we captured from the NYAN app.
-// Byte 13 contains the zero-based image number.
+// Packet format determined through independent analysis of
+// Bluetooth communications between the NYAN application and
+// legitimately obtained hardware.
+//
+// This implementation was independently written and does not
+// contain manufacturer firmware or source code.
 //
 // Image 3 = 0x02
 // Image 4 = 0x03
@@ -485,7 +489,7 @@ void handleRoot() {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Nyan Backpack - BLE Pairing</title>
+  <title>ESP32 Controller for NYAN Gear Backpacks — Unofficial</title>
   <style>
     * {
       margin: 0;
@@ -1143,7 +1147,7 @@ void setup() {
 
   Serial.println();
   Serial.println("=============================");
-  Serial.println(" NYAN Motorcycle Controller");
+  Serial.println("ESP32 Controller for NYAN Gear Backpacks — Unofficial");
   Serial.println("=============================");
 
   // ----------------------------------------------------------
